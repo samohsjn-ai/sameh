@@ -1,0 +1,691 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Core Helper Primitives ----------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'samoh.sjn@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return isBootstrappedAdmin()
+        ? 'super_admin'
+        : (hasUserDoc() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role : 'none');
+    }
+
+    function isActiveUser() {
+      return isBootstrappedAdmin() || (
+        isVerified() && hasUserDoc() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isActiveUser() && userRole() == 'super_admin');
+    }
+
+    function isQualityManager() {
+      return isAdmin() || (isActiveUser() && userRole() == 'quality_manager');
+    }
+
+    function isQualityStaff() {
+      return isQualityManager() || (isActiveUser() && userRole() == 'quality_engineer');
+    }
+
+    function isContractorManager() {
+      return isQualityStaff() || (isActiveUser() && userRole() == 'contractor_manager');
+    }
+
+    function isFieldStaff() {
+      return isContractorManager() || (isActiveUser() && userRole() == 'pavly_member');
+    }
+
+    function optStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function optNum(data, key, minVal, maxVal) {
+      return !(key in data) || ((data[key] is number) && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function optList(data, key, maxSize) {
+      return !(key in data) || ((data[key] is list) && data[key].size() <= maxSize);
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'department', 'jobTitle', 'phone', 'assignedZones', 'active', 'createdAt', 'updatedAt'])
+        && d.uid is string && isValidId(d.uid)
+        && d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 150
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 200
+        && d.role in ['super_admin', 'quality_manager', 'quality_engineer', 'contractor_manager', 'pavly_member', 'auditor']
+        && d.active is bool
+        && optStr(d, 'department', 120)
+        && optStr(d, 'jobTitle', 120)
+        && optStr(d, 'phone', 50)
+        && optList(d, 'assignedZones', 30);
+    }
+
+    function isValidFactoryMap(d) {
+      return d.keys().hasAll(['name', 'building', 'floor', 'imageSourceType', 'approved', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['name', 'building', 'floor', 'imageSourceType', 'imageFileId', 'imageAssetUrl', 'originalFileName', 'version', 'approved', 'zones', 'aiAnalysisSummary', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 180
+        && d.building is string && d.building.size() <= 120
+        && d.floor is string && d.floor.size() <= 60
+        && d.imageSourceType in ['file', 'asset']
+        && d.approved is bool
+        && optStr(d, 'imageFileId', 128)
+        && optStr(d, 'imageAssetUrl', 400)
+        && optStr(d, 'originalFileName', 200)
+        && optNum(d, 'version', 1, 9999)
+        && optList(d, 'zones', 50)
+        && optStr(d, 'aiAnalysisSummary', 3000)
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidStationType(d) {
+      return d.keys().hasAll(['code', 'nameAr', 'nameEn', 'category', 'active'])
+        && d.keys().hasOnly(['code', 'nameAr', 'nameEn', 'category', 'color', 'active', 'createdAt', 'updatedAt'])
+        && d.code is string && d.code.size() >= 1 && d.code.size() <= 60
+        && d.nameAr is string && d.nameAr.size() >= 1 && d.nameAr.size() <= 150
+        && d.nameEn is string && d.nameEn.size() >= 1 && d.nameEn.size() <= 150
+        && d.category in ['rodent', 'flying', 'crawling', 'other']
+        && optStr(d, 'color', 30)
+        && d.active is bool;
+    }
+
+    function isValidStation(d) {
+      return d.keys().hasAll(['stationCode', 'typeId', 'category', 'mapId', 'zoneName', 'x', 'y', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['stationCode', 'typeId', 'typeNameAr', 'category', 'mapId', 'zoneName', 'locationNotes', 'x', 'y', 'installDate', 'status', 'lastInspectionDate', 'lastInspectionResult', 'correctiveActionNotes', 'photoFileId', 'incidentCount', 'visitCount', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.stationCode is string && d.stationCode.size() >= 1 && d.stationCode.size() <= 60
+        && d.typeId is string && d.typeId.size() <= 128
+        && optStr(d, 'typeNameAr', 150)
+        && d.category in ['rodent', 'flying', 'crawling', 'other']
+        && d.mapId is string && d.mapId.size() <= 128
+        && d.zoneName is string && d.zoneName.size() <= 150
+        && optStr(d, 'locationNotes', 500)
+        && d.x is number && d.x >= 0 && d.x <= 100
+        && d.y is number && d.y >= 0 && d.y <= 100
+        && optStr(d, 'installDate', 40)
+        && d.status in ['active', 'needs_followup', 'infestation', 'missing', 'damaged', 'disabled']
+        && optStr(d, 'lastInspectionDate', 40)
+        && optStr(d, 'lastInspectionResult', 300)
+        && optStr(d, 'correctiveActionNotes', 1000)
+        && optStr(d, 'photoFileId', 128)
+        && optNum(d, 'incidentCount', 0, 100000)
+        && optNum(d, 'visitCount', 0, 100000)
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidIncident(d) {
+      return d.keys().hasAll(['incidentCode', 'discoveredAt', 'reportedByUid', 'reportedByName', 'zoneName', 'pestType', 'severity', 'workflowStatus', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['incidentCode', 'discoveredAt', 'reportedByUid', 'reportedByName', 'zoneName', 'exactLocation', 'pestType', 'infestationType', 'severity', 'countObserved', 'description', 'stationId', 'stationCode', 'mapId', 'photoFileIds', 'evidenceFileIds', 'immediateActions', 'productImpact', 'pavlyNotified', 'correctiveActionRequired', 'assignedTo', 'targetCloseDate', 'workflowStatus', 'isRecurring', 'aiAnalysisText', 'aiReviewed', 'verificationNotes', 'closedByUid', 'closedAt', 'historyLog', 'isDemo', 'createdAt', 'updatedAt'])
+        && d.incidentCode is string && d.incidentCode.size() >= 1 && d.incidentCode.size() <= 60
+        && d.discoveredAt is string && d.discoveredAt.size() <= 60
+        && d.reportedByUid is string && d.reportedByUid.size() <= 128
+        && d.reportedByName is string && d.reportedByName.size() <= 150
+        && d.zoneName is string && d.zoneName.size() <= 150
+        && optStr(d, 'exactLocation', 300)
+        && d.pestType in ['rodents', 'flying_insects', 'crawling_insects', 'stored_product_insects', 'birds', 'other']
+        && optStr(d, 'infestationType', 120)
+        && d.severity in ['critical', 'high', 'medium', 'low']
+        && optNum(d, 'countObserved', 0, 100000)
+        && optStr(d, 'description', 2000)
+        && optStr(d, 'stationId', 128)
+        && optStr(d, 'stationCode', 60)
+        && optStr(d, 'mapId', 128)
+        && optList(d, 'photoFileIds', 10)
+        && optList(d, 'evidenceFileIds', 10)
+        && optStr(d, 'immediateActions', 1500)
+        && optBool(d, 'productImpact')
+        && optBool(d, 'pavlyNotified')
+        && optStr(d, 'correctiveActionRequired', 1500)
+        && optStr(d, 'assignedTo', 150)
+        && optStr(d, 'targetCloseDate', 40)
+        && d.workflowStatus in ['new', 'under_investigation', 'corrective_assigned', 'under_implementation', 'verification', 'closed']
+        && optBool(d, 'isRecurring')
+        && optStr(d, 'aiAnalysisText', 4000)
+        && optBool(d, 'aiReviewed')
+        && optStr(d, 'verificationNotes', 1500)
+        && optStr(d, 'closedByUid', 128)
+        && optStr(d, 'closedAt', 60)
+        && optList(d, 'historyLog', 40)
+        && optBool(d, 'isDemo');
+    }
+
+    function isValidTrapScan(d) {
+      return d.keys().hasAll(['scanCode', 'scannedAt', 'scannedByUid', 'scannedByName', 'zoneName', 'trapType', 'totalCount', 'speciesBreakdown', 'riskLevel', 'summaryAr', 'recommendedActionAr', 'reviewStatus', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['scanCode', 'scannedAt', 'scannedByUid', 'scannedByName', 'stationId', 'stationCode', 'zoneName', 'trapType', 'ocrStationCode', 'ocrDateText', 'ocrTextRaw', 'photoFileId', 'totalCount', 'speciesBreakdown', 'riskLevel', 'summaryAr', 'recommendedActionAr', 'reviewStatus', 'linkedIncidentId', 'reviewerNotes', 'isDemo', 'createdAt', 'updatedAt'])
+        && d.scanCode is string && d.scanCode.size() >= 1 && d.scanCode.size() <= 60
+        && d.scannedAt is string && d.scannedAt.size() <= 60
+        && d.scannedByUid is string && d.scannedByUid.size() <= 128
+        && d.scannedByName is string && d.scannedByName.size() <= 150
+        && optStr(d, 'stationId', 128)
+        && optStr(d, 'stationCode', 60)
+        && d.zoneName is string && d.zoneName.size() <= 150
+        && d.trapType in ['glue_board', 'ilt_uv', 'pheromone', 'crawling_sticky', 'rodent_glue', 'unknown']
+        && optStr(d, 'ocrStationCode', 80)
+        && optStr(d, 'ocrDateText', 80)
+        && optStr(d, 'ocrTextRaw', 2000)
+        && optStr(d, 'photoFileId', 128)
+        && d.totalCount is number && d.totalCount >= 0 && d.totalCount <= 100000
+        && d.speciesBreakdown is list && d.speciesBreakdown.size() <= 30
+        && d.riskLevel in ['critical', 'high', 'medium', 'low']
+        && d.summaryAr is string && d.summaryAr.size() <= 2500
+        && d.recommendedActionAr is string && d.recommendedActionAr.size() <= 2500
+        && d.reviewStatus in ['pending_review', 'approved', 'incident_created']
+        && optStr(d, 'linkedIncidentId', 128)
+        && optStr(d, 'reviewerNotes', 1500)
+        && optBool(d, 'isDemo');
+    }
+
+    function isValidContractorProfile(d) {
+      return d.keys().hasAll(['legalName', 'status', 'updatedAt'])
+        && d.keys().hasOnly(['legalName', 'phone', 'email', 'address', 'accountManager', 'contractStart', 'contractEnd', 'scopeOfServices', 'agreedVisitsPerMonth', 'servicesProvided', 'licenseNumber', 'licenseExpiry', 'status', 'isDemo', 'updatedAt'])
+        && d.legalName is string && d.legalName.size() >= 1 && d.legalName.size() <= 200
+        && optStr(d, 'phone', 60)
+        && optStr(d, 'email', 150)
+        && optStr(d, 'address', 300)
+        && optStr(d, 'accountManager', 150)
+        && optStr(d, 'contractStart', 40)
+        && optStr(d, 'contractEnd', 40)
+        && optStr(d, 'scopeOfServices', 2000)
+        && optNum(d, 'agreedVisitsPerMonth', 0, 500)
+        && optStr(d, 'servicesProvided', 1500)
+        && optStr(d, 'licenseNumber', 100)
+        && optStr(d, 'licenseExpiry', 40)
+        && d.status in ['active', 'expiring_soon', 'expired', 'suspended']
+        && optBool(d, 'isDemo');
+    }
+
+    function isValidPavlyMember(d) {
+      return d.keys().hasAll(['fullName', 'employeeId', 'jobTitle', 'approvalStatus', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['fullName', 'employeeId', 'jobTitle', 'phone', 'joinDate', 'specialty', 'photoFileId', 'approvalStatus', 'certificates', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.fullName is string && d.fullName.size() >= 1 && d.fullName.size() <= 150
+        && d.employeeId is string && d.employeeId.size() <= 60
+        && d.jobTitle is string && d.jobTitle.size() <= 120
+        && optStr(d, 'phone', 60)
+        && optStr(d, 'joinDate', 40)
+        && optStr(d, 'specialty', 150)
+        && optStr(d, 'photoFileId', 128)
+        && d.approvalStatus in ['approved', 'pending', 'suspended', 'expired']
+        && optList(d, 'certificates', 20)
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidQualityEngineer(d) {
+      return d.keys().hasAll(['name', 'employeeCode', 'department', 'jobTitle', 'active', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['name', 'employeeCode', 'department', 'jobTitle', 'phone', 'email', 'assignedZones', 'permissionsSummary', 'photoFileId', 'linkedUid', 'active', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 150
+        && d.employeeCode is string && d.employeeCode.size() <= 60
+        && d.department is string && d.department.size() <= 120
+        && d.jobTitle is string && d.jobTitle.size() <= 120
+        && optStr(d, 'phone', 60)
+        && optStr(d, 'email', 150)
+        && optList(d, 'assignedZones', 30)
+        && optStr(d, 'permissionsSummary', 300)
+        && optStr(d, 'photoFileId', 128)
+        && optStr(d, 'linkedUid', 128)
+        && d.active is bool
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidVisit(d) {
+      return d.keys().hasAll(['visitCode', 'scheduledDate', 'visitType', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['visitCode', 'scheduledDate', 'scheduledTime', 'visitType', 'pavlyMemberNames', 'pavlyMemberIds', 'engineerName', 'engineerId', 'zones', 'mapId', 'plannedStationIds', 'inspectedRecords', 'uninspectedNotes', 'servicesPlanned', 'materialsUsed', 'technicalNotes', 'recommendations', 'beforePhotoFileIds', 'afterPhotoFileIds', 'status', 'startedAt', 'endedAt', 'approvedByName', 'signatureText', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.visitCode is string && d.visitCode.size() >= 1 && d.visitCode.size() <= 60
+        && d.scheduledDate is string && d.scheduledDate.size() <= 40
+        && optStr(d, 'scheduledTime', 20)
+        && d.visitType in ['routine', 'emergency', 'followup', 'audit']
+        && optList(d, 'pavlyMemberNames', 25)
+        && optList(d, 'pavlyMemberIds', 25)
+        && optStr(d, 'engineerName', 150)
+        && optStr(d, 'engineerId', 128)
+        && optList(d, 'zones', 40)
+        && optStr(d, 'mapId', 128)
+        && optList(d, 'plannedStationIds', 150)
+        && optList(d, 'inspectedRecords', 150)
+        && optList(d, 'uninspectedNotes', 100)
+        && optStr(d, 'servicesPlanned', 1000)
+        && optStr(d, 'materialsUsed', 1000)
+        && optStr(d, 'technicalNotes', 2500)
+        && optStr(d, 'recommendations', 1500)
+        && optList(d, 'beforePhotoFileIds', 10)
+        && optList(d, 'afterPhotoFileIds', 10)
+        && d.status in ['scheduled', 'in_progress', 'completed', 'overdue', 'cancelled']
+        && optStr(d, 'startedAt', 60)
+        && optStr(d, 'endedAt', 60)
+        && optStr(d, 'approvedByName', 150)
+        && optStr(d, 'signatureText', 200)
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidDocument(d) {
+      return d.keys().hasAll(['docCode', 'title', 'category', 'reviewStatus', 'version', 'uploadedByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['docCode', 'title', 'category', 'subCategory', 'issuer', 'issueDate', 'expiryDate', 'uploadedAt', 'uploadedByUid', 'uploadedByName', 'reviewStatus', 'reviewNotes', 'version', 'fileId', 'fileName', 'mimeType', 'fileSize', 'previousVersions', 'ocrSummary', 'linkedMemberId', 'isDemo', 'createdAt', 'updatedAt'])
+        && d.docCode is string && d.docCode.size() >= 1 && d.docCode.size() <= 60
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 200
+        && d.category in ['contract', 'legal', 'training', 'technical', 'reports']
+        && optStr(d, 'subCategory', 120)
+        && optStr(d, 'issuer', 150)
+        && optStr(d, 'issueDate', 40)
+        && optStr(d, 'expiryDate', 40)
+        && optStr(d, 'uploadedAt', 60)
+        && d.uploadedByUid is string && d.uploadedByUid.size() <= 128
+        && optStr(d, 'uploadedByName', 150)
+        && d.reviewStatus in ['pending_review', 'approved', 'rejected']
+        && optStr(d, 'reviewNotes', 1000)
+        && d.version is number && d.version >= 1 && d.version <= 999
+        && optStr(d, 'fileId', 128)
+        && optStr(d, 'fileName', 250)
+        && optStr(d, 'mimeType', 120)
+        && optNum(d, 'fileSize', 0, 20000000)
+        && optList(d, 'previousVersions', 20)
+        && optStr(d, 'ocrSummary', 3000)
+        && optStr(d, 'linkedMemberId', 128)
+        && optBool(d, 'isDemo');
+    }
+
+    function isValidCapa(d) {
+      return d.keys().hasAll(['capaCode', 'sourceType', 'description', 'severity', 'responsible', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['capaCode', 'sourceType', 'sourceId', 'sourceRef', 'description', 'location', 'severity', 'responsible', 'rootCause', 'correctiveAction', 'deadline', 'evidenceNotes', 'evidenceFileIds', 'effectivenessVerification', 'status', 'closedAt', 'closedByUid', 'isDemo', 'createdByUid', 'createdAt', 'updatedAt'])
+        && d.capaCode is string && d.capaCode.size() >= 1 && d.capaCode.size() <= 60
+        && d.sourceType in ['incident', 'visit', 'station', 'document', 'evaluation', 'audit']
+        && optStr(d, 'sourceId', 128)
+        && optStr(d, 'sourceRef', 100)
+        && d.description is string && d.description.size() >= 1 && d.description.size() <= 2000
+        && optStr(d, 'location', 200)
+        && d.severity in ['critical', 'high', 'medium', 'low']
+        && d.responsible is string && d.responsible.size() <= 150
+        && optStr(d, 'rootCause', 2000)
+        && optStr(d, 'correctiveAction', 2000)
+        && optStr(d, 'deadline', 40)
+        && optStr(d, 'evidenceNotes', 1500)
+        && optList(d, 'evidenceFileIds', 10)
+        && optStr(d, 'effectivenessVerification', 1500)
+        && d.status in ['open', 'in_progress', 'pending_verification', 'closed']
+        && optStr(d, 'closedAt', 60)
+        && optStr(d, 'closedByUid', 128)
+        && optBool(d, 'isDemo')
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidEvaluation(d) {
+      return d.keys().hasAll(['evalCode', 'periodType', 'periodLabel', 'totalScore', 'evaluatedByUid', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['evalCode', 'periodType', 'periodLabel', 'scores', 'totalScore', 'passThreshold', 'nonConformities', 'correctiveActions', 'aiSummary', 'evaluatedByUid', 'evaluatedByName', 'isDemo', 'createdAt', 'updatedAt'])
+        && d.evalCode is string && d.evalCode.size() >= 1 && d.evalCode.size() <= 60
+        && d.periodType in ['monthly', 'quarterly', 'annual']
+        && d.periodLabel is string && d.periodLabel.size() <= 100
+        && optList(d, 'scores', 20)
+        && d.totalScore is number && d.totalScore >= 0 && d.totalScore <= 100
+        && optNum(d, 'passThreshold', 0, 100)
+        && optStr(d, 'nonConformities', 2000)
+        && optStr(d, 'correctiveActions', 2000)
+        && optStr(d, 'aiSummary', 3000)
+        && d.evaluatedByUid is string && d.evaluatedByUid.size() <= 128
+        && optStr(d, 'evaluatedByName', 150)
+        && optBool(d, 'isDemo');
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['type', 'severity', 'title', 'message', 'createdByUid', 'createdAt'])
+        && d.keys().hasOnly(['type', 'severity', 'title', 'message', 'targetModule', 'targetEntityId', 'readByUids', 'createdByUid', 'createdAt'])
+        && d.type is string && d.type.size() <= 60
+        && d.severity in ['critical', 'high', 'medium', 'info']
+        && d.title is string && d.title.size() <= 200
+        && d.message is string && d.message.size() <= 1000
+        && optStr(d, 'targetModule', 60)
+        && optStr(d, 'targetEntityId', 128)
+        && optList(d, 'readByUids', 100)
+        && d.createdByUid is string && d.createdByUid.size() <= 128;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorName', 'timestamp'])
+        && d.keys().hasOnly(['action', 'entityType', 'entityId', 'entityRef', 'summary', 'actorUid', 'actorName', 'actorRole', 'timestamp'])
+        && d.action is string && d.action.size() <= 60
+        && d.entityType is string && d.entityType.size() <= 60
+        && d.entityId is string && d.entityId.size() <= 128
+        && optStr(d, 'entityRef', 100)
+        && d.summary is string && d.summary.size() <= 500
+        && d.actorUid == request.auth.uid
+        && d.actorName is string && d.actorName.size() <= 150
+        && optStr(d, 'actorRole', 60)
+        && d.timestamp == request.time;
+    }
+
+    function isValidFileMeta(d) {
+      return d.keys().hasAll(['name', 'mimeType', 'sizeBytes', 'chunkCount', 'uploadedByUid', 'createdAt'])
+        && d.keys().hasOnly(['name', 'mimeType', 'sizeBytes', 'chunkCount', 'category', 'uploadedByUid', 'createdAt'])
+        && d.name is string && d.name.size() <= 250
+        && d.mimeType is string && d.mimeType.size() <= 120
+        && d.sizeBytes is number && d.sizeBytes >= 0 && d.sizeBytes <= 15000000
+        && d.chunkCount is number && d.chunkCount >= 1 && d.chunkCount <= 25
+        && optStr(d, 'category', 60)
+        && d.uploadedByUid == request.auth.uid
+        && d.createdAt == request.time;
+    }
+
+    function isValidFileChunk(d) {
+      return d.keys().hasAll(['index', 'data'])
+        && d.keys().hasOnly(['index', 'data'])
+        && d.index is number && d.index >= 0 && d.index <= 25
+        && d.data is string && d.data.size() <= 750000;
+    }
+
+    // ---------- Connection test path ----------
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // ---------- Users & RBAC ----------
+    match /users/{uid} {
+      allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isQualityManager());
+      allow list: if isQualityManager();
+      allow create: if isVerified() && isValidId(uid) && isValidUserProfile(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && request.auth.uid == uid)
+          || (request.auth.uid == uid && incoming().role == 'auditor' && incoming().active == true)
+          || isAdmin()
+        );
+      allow update: if isVerified() && isValidId(uid) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (request.auth.uid == uid
+              && incoming().role == existing().role
+              && incoming().active == existing().active
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'department', 'jobTitle', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(uid) && uid != request.auth.uid;
+    }
+
+    // ---------- Factory Maps ----------
+    match /maps/{mapId} {
+      allow get: if isActiveUser() && isValidId(mapId);
+      allow list: if isActiveUser();
+      allow create: if isQualityStaff() && isValidId(mapId) && isValidFactoryMap(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isQualityStaff() && isValidId(mapId) && isValidFactoryMap(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isQualityManager() && isValidId(mapId);
+    }
+
+    // ---------- Station Types ----------
+    match /stationTypes/{typeId} {
+      allow get: if isActiveUser() && isValidId(typeId);
+      allow list: if isActiveUser();
+      allow create: if isQualityManager() && isValidId(typeId) && isValidStationType(incoming());
+      allow update: if isQualityManager() && isValidId(typeId) && isValidStationType(incoming());
+      allow delete: if isAdmin() && isValidId(typeId);
+    }
+
+    // ---------- Pest Stations ----------
+    match /stations/{stationId} {
+      allow get: if isActiveUser() && isValidId(stationId);
+      allow list: if isActiveUser();
+      allow create: if isQualityStaff() && isValidId(stationId) && isValidStation(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isFieldStaff() && isValidId(stationId) && isValidStation(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isQualityStaff()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lastInspectionDate', 'lastInspectionResult', 'correctiveActionNotes', 'photoFileId', 'visitCount', 'updatedAt'])
+        );
+      allow delete: if isQualityManager() && isValidId(stationId);
+    }
+
+    // ---------- Pest Incidents ----------
+    match /incidents/{incidentId} {
+      allow get: if isActiveUser() && isValidId(incidentId);
+      allow list: if isActiveUser();
+      allow create: if isQualityStaff() && isValidId(incidentId) && isValidIncident(incoming())
+        && incoming().reportedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isContractorManager() && isValidId(incidentId) && isValidIncident(incoming())
+        && incoming().reportedByUid == existing().reportedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isQualityManager())
+          || (existing().workflowStatus != 'closed' && isQualityStaff())
+          || (existing().workflowStatus != 'closed' && incoming().workflowStatus != 'closed'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['immediateActions', 'evidenceFileIds', 'workflowStatus', 'historyLog', 'updatedAt']))
+        )
+        && (incoming().workflowStatus != 'closed' || (
+          isQualityStaff() && ('verificationNotes' in incoming()) && incoming().verificationNotes.size() >= 3
+        ));
+      allow delete: if isAdmin() && isValidId(incidentId);
+    }
+
+    // ---------- AI Vision & OCR Trap Scans ----------
+    match /trapScans/{scanId} {
+      allow get: if isActiveUser() && isValidId(scanId);
+      allow list: if isActiveUser();
+      allow create: if isFieldStaff() && isValidId(scanId) && isValidTrapScan(incoming())
+        && incoming().scannedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isQualityStaff() && isValidId(scanId) && isValidTrapScan(incoming())
+        && incoming().scannedByUid == existing().scannedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isQualityManager() && isValidId(scanId);
+    }
+
+    // ---------- Contractor Master Profile ----------
+    match /contractor/{docId} {
+      allow get: if isActiveUser() && isValidId(docId);
+      allow list: if isActiveUser();
+      allow create, update: if isQualityManager() && isValidId(docId) && isValidContractorProfile(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    // ---------- Pavly Team Members ----------
+    match /pavlyTeam/{memberId} {
+      allow get: if isActiveUser() && isValidId(memberId);
+      allow list: if isActiveUser();
+      allow create: if isContractorManager() && isValidId(memberId) && isValidPavlyMember(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isQualityManager() || incoming().approvalStatus == 'pending');
+      allow update: if isContractorManager() && isValidId(memberId) && isValidPavlyMember(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isQualityManager() || incoming().approvalStatus == existing().approvalStatus);
+      allow delete: if isQualityManager() && isValidId(memberId);
+    }
+
+    // ---------- Quality Engineers ----------
+    match /qualityEngineers/{engineerId} {
+      allow get: if isActiveUser() && isValidId(engineerId);
+      allow list: if isActiveUser();
+      allow create: if isQualityManager() && isValidId(engineerId) && isValidQualityEngineer(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isQualityManager() && isValidId(engineerId) && isValidQualityEngineer(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(engineerId);
+    }
+
+    // ---------- Visits ----------
+    match /visits/{visitId} {
+      allow get: if isActiveUser() && isValidId(visitId);
+      allow list: if isActiveUser();
+      allow create: if isQualityStaff() && isValidId(visitId) && isValidVisit(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isFieldStaff() && isValidId(visitId) && isValidVisit(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isQualityStaff()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['inspectedRecords', 'uninspectedNotes', 'materialsUsed', 'technicalNotes', 'beforePhotoFileIds', 'afterPhotoFileIds', 'startedAt', 'updatedAt'])
+        );
+      allow delete: if isQualityManager() && isValidId(visitId);
+    }
+
+    // ---------- Controlled Documents ----------
+    match /documents/{docId} {
+      allow get: if isActiveUser() && isValidId(docId);
+      allow list: if isActiveUser();
+      allow create: if isContractorManager() && isValidId(docId) && isValidDocument(incoming())
+        && incoming().uploadedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isQualityManager() || incoming().reviewStatus == 'pending_review');
+      allow update: if isContractorManager() && isValidId(docId) && isValidDocument(incoming())
+        && incoming().uploadedByUid == existing().uploadedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isQualityManager() || (incoming().reviewStatus == 'pending_review' && existing().reviewStatus != 'approved'));
+      allow delete: if isQualityManager() && isValidId(docId);
+    }
+
+    // ---------- CAPA Records ----------
+    match /capas/{capaId} {
+      allow get: if isActiveUser() && isValidId(capaId);
+      allow list: if isActiveUser();
+      allow create: if isQualityStaff() && isValidId(capaId) && isValidCapa(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isContractorManager() && isValidId(capaId) && isValidCapa(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isQualityManager()
+          || (existing().status != 'closed' && isQualityStaff())
+          || (existing().status != 'closed' && incoming().status != 'closed'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['evidenceNotes', 'evidenceFileIds', 'status', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(capaId);
+    }
+
+    // ---------- Contractor Evaluations ----------
+    match /evaluations/{evalId} {
+      allow get: if isActiveUser() && isValidId(evalId);
+      allow list: if isActiveUser();
+      allow create: if isQualityManager() && isValidId(evalId) && isValidEvaluation(incoming())
+        && incoming().evaluatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isQualityManager() && isValidId(evalId) && isValidEvaluation(incoming())
+        && incoming().evaluatedByUid == existing().evaluatedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(evalId);
+    }
+
+    // ---------- Notifications ----------
+    match /notifications/{notifId} {
+      allow get: if isActiveUser() && isValidId(notifId);
+      allow list: if isActiveUser();
+      allow create: if isFieldStaff() && isValidId(notifId) && isValidNotification(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isActiveUser() && isValidId(notifId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['readByUids'])
+        && optList(incoming(), 'readByUids', 100);
+      allow delete: if isQualityManager() && isValidId(notifId);
+    }
+
+    // ---------- Audit Logs (Append-only) ----------
+    match /auditLogs/{logId} {
+      allow get: if isQualityManager() && isValidId(logId);
+      allow list: if isQualityManager();
+      allow create: if isActiveUser() && isValidId(logId) && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // ---------- Chunked Persistent Files ----------
+    match /files/{fileId} {
+      allow get: if isActiveUser() && isValidId(fileId);
+      allow list: if isQualityManager();
+      allow create: if isFieldStaff() && isValidId(fileId) && isValidFileMeta(incoming());
+      allow update: if false;
+      allow delete: if isQualityManager() && isValidId(fileId);
+
+      match /chunks/{chunkId} {
+        allow get: if isActiveUser() && isValidId(fileId) && isValidId(chunkId);
+        allow list: if isActiveUser() && isValidId(fileId);
+        allow create: if isFieldStaff() && isValidId(fileId) && isValidId(chunkId)
+          && isValidFileChunk(incoming())
+          && exists(/databases/$(database)/documents/files/$(fileId));
+        allow update: if false;
+        allow delete: if isQualityManager() && isValidId(fileId) && isValidId(chunkId);
+      }
+    }
+
+    // ---------- System Settings & Evaluation Weights ----------
+    match /settings/{docId} {
+      allow get: if isActiveUser() && isValidId(docId);
+      allow list: if isActiveUser();
+      allow create, update: if isQualityManager() && isValidId(docId)
+        && incoming().keys().size() <= 30;
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+  }
+}

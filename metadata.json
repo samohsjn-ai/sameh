@@ -1,0 +1,6 @@
+{
+  "name": "GOODIES – Pest Control Management System",
+  "description": "Integrated Pest Control Management System (IPM) for GOODIES EGYPT CHTURA — interactive factory maps, station QR tracking, pest incident monitoring, Pavly contractor & team management, visit reports, document control, CAPA, evaluations, and AI vision/OCR analysis.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
